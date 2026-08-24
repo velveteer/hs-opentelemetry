@@ -36,6 +36,7 @@ library:
   - http-conduit
   - http-types
   - text
+  - thread-utils-context
   - unliftio
   - unordered-containers
 
@@ -57,4 +58,6 @@ tests:
     - text
     - http-client
     - http-types
+    - network
+    - vector
     - unordered-containers

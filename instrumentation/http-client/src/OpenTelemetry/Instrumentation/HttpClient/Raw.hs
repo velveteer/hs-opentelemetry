@@ -39,6 +39,7 @@ module OpenTelemetry.Instrumentation.HttpClient.Raw (
   httpVersionText,
 ) where
 
+import qualified Control.Concurrent.Thread.Storage as TSM
 import Control.Applicative ((<|>))
 import Control.Exception (SomeException, catch, throwIO)
 import Control.Monad (forM_, when)
@@ -103,24 +104,36 @@ httpClientInstrumentationConfig :: HttpClientInstrumentationConfig
 httpClientInstrumentationConfig = mempty
 
 
--- Context key for the span created by Manager-level hooks, so we can
--- retrieve "our" span in managerModifyResponse without confusing it with
--- a caller's span.
-managedSpanKey :: Ctx.Key Span
-managedSpanKey = unsafePerformIO $ Ctx.newKey "http-client.managed-span"
-{-# NOINLINE managedSpanKey #-}
+-- | An in-flight request, opened by managerModifyRequest and settled by
+-- managerModifyResponse or managerWrapException.
+data PendingRequest = PendingRequest
+  { pendingSpan :: Span
+  , pendingToken :: Token
+  , pendingContext :: Ctx.Context
+  , pendingStartNs :: Word64
+  , pendingRequest :: Request
+  }
 
 
--- Context key to stash the attach token so we can restore context
--- after managerModifyResponse completes.
-parentTokenKey :: Ctx.Key Token
-parentTokenKey = unsafePerformIO $ Ctx.newKey "http-client.parent-token"
-{-# NOINLINE parentTokenKey #-}
+-- | Handoff between the manager hooks, which share no state. Not the
+-- OpenTelemetry context, which the hooks do not exclusively own.
+pendingRequests :: TSM.ThreadStorageMap [PendingRequest]
+pendingRequests = unsafePerformIO TSM.newThreadStorageMap
+{-# NOINLINE pendingRequests #-}
 
 
-metricStartKey :: Ctx.Key (Word64, Request)
-metricStartKey = unsafePerformIO $ Ctx.newKey "http-client.metric-start"
-{-# NOINLINE metricStartKey #-}
+peekPending :: IO (Maybe PendingRequest)
+peekPending = TSM.update pendingRequests $ \prev ->
+  (prev, listToMaybe (fromMaybe [] prev))
+
+
+pushPending :: PendingRequest -> IO ()
+pushPending p = TSM.update pendingRequests $ \prev -> (Just (p : fromMaybe [] prev), ())
+
+
+-- | Takes everything outstanding on this thread, most recent first.
+drainPending :: IO [PendingRequest]
+drainPending = TSM.update pendingRequests $ \prev -> (Nothing, fromMaybe [] prev)
 
 
 httpTracerProvider :: (MonadIO m) => m Tracer
@@ -230,61 +243,72 @@ instrumentManagerSettings conf settings = do
     settings
       { managerModifyRequest = \req -> do
           req' <- managerModifyRequest settings req
-          parentCtx <- getContext
+          -- http-client runs this hook once in responseOpen and again for every
+          -- redirect hop, but runs managerModifyResponse only once. Opening a span
+          -- per call would leave all but one unended, so later calls only carry the
+          -- propagation headers of the request already in flight.
+          existing <- peekPending
+          case existing of
+            Just pending -> do
+              propagator <- getGlobalTextMapPropagator
+              hdrs <- injectToHeaders propagator (pendingContext pending) (requestHeaders req')
+              pure req' {requestHeaders = hdrs}
+            Nothing -> do
+              parentCtx <- getContext
 
-          let methodText = T.decodeUtf8 (method req')
-              reqSpanName = fromMaybe methodText (requestName conf)
+              let methodText = T.decodeUtf8 (method req')
+                  reqSpanName = fromMaybe methodText (requestName conf)
 
-          s <-
-            createSpanWithoutCallStack
-              tracer
-              parentCtx
-              reqSpanName
-              defaultSpanArguments {kind = Client}
+              s <-
+                createSpanWithoutCallStack
+                  tracer
+                  parentCtx
+                  reqSpanName
+                  defaultSpanArguments {kind = Client}
 
-          let newCtx =
-                Ctx.insert managedSpanKey s
-                  . insertSpan s
-                  $ parentCtx
+              let newCtx = insertSpan s parentCtx
 
-          tok <- attachContext newCtx
-          adjustContext (Ctx.insert parentTokenKey tok)
+              tok <- attachContext newCtx
 
-          upDownCounterAdd (hcmActive hcm) 1 (metricRequestAttrs req')
+              upDownCounterAdd (hcmActive hcm) 1 (metricRequestAttrs req')
 
-          addRequestAttributes conf s req'
+              addRequestAttributes conf s req'
 
-          propagator <- getGlobalTextMapPropagator
-          ctx' <- getContext
-          hdrs <- injectToHeaders propagator ctx' (requestHeaders req')
-          startTs <- getTimestamp
-          adjustContext (Ctx.insert metricStartKey (timestampNanoseconds startTs, req'))
-          pure req' {requestHeaders = hdrs}
+              propagator <- getGlobalTextMapPropagator
+              hdrs <- injectToHeaders propagator newCtx (requestHeaders req')
+              startTs <- getTimestamp
+              pushPending
+                PendingRequest
+                  { pendingSpan = s
+                  , pendingToken = tok
+                  , pendingContext = newCtx
+                  , pendingStartNs = timestampNanoseconds startTs
+                  , pendingRequest = req'
+                  }
+              pure req' {requestHeaders = hdrs}
       , managerModifyResponse = \resp -> do
           resp' <- managerModifyResponse settings resp
-          ctx <- getContext
-          forM_ (Ctx.lookup managedSpanKey ctx) $ \s -> do
-            instrumentResponseOnSpan conf s resp'
-            endSpan s Nothing
-          forM_ (Ctx.lookup metricStartKey ctx) $ \(startNs, origReq) -> do
+          pending <- drainPending
+          forM_ pending $ \p -> do
+            instrumentResponseOnSpan conf (pendingSpan p) resp'
+            endSpan (pendingSpan p) Nothing
             endTs <- getTimestamp
-            upDownCounterAdd (hcmActive hcm) (-1) (metricRequestAttrs origReq)
-            recordResponseMetrics hcm origReq startNs (timestampNanoseconds endTs) resp'
-          forM_ (Ctx.lookup parentTokenKey ctx) detachContext
+            upDownCounterAdd (hcmActive hcm) (-1) (metricRequestAttrs (pendingRequest p))
+            recordResponseMetrics hcm (pendingRequest p) (pendingStartNs p) (timestampNanoseconds endTs) resp'
+            detachContext (pendingToken p)
           pure resp'
       , managerWrapException = \req action ->
           managerWrapException settings req action `catch` \(e :: SomeException) -> do
-            ctx <- getContext
-            forM_ (Ctx.lookup managedSpanKey ctx) $ \s -> do
+            pending <- drainPending
+            forM_ pending $ \p -> do
               let errText = T.pack (show e)
-              addAttributes s [(unkey SC.error_type, toAttribute errText)]
-              setStatus s (Error errText)
-              endSpan s Nothing
-            forM_ (Ctx.lookup metricStartKey ctx) $ \(startNs, origReq) -> do
+              addAttributes (pendingSpan p) [(unkey SC.error_type, toAttribute errText)]
+              setStatus (pendingSpan p) (Error errText)
+              endSpan (pendingSpan p) Nothing
               endTs <- getTimestamp
-              upDownCounterAdd (hcmActive hcm) (-1) (metricRequestAttrs origReq)
-              recordErrorMetrics hcm origReq startNs (timestampNanoseconds endTs) e
-            forM_ (Ctx.lookup parentTokenKey ctx) detachContext
+              upDownCounterAdd (hcmActive hcm) (-1) (metricRequestAttrs (pendingRequest p))
+              recordErrorMetrics hcm (pendingRequest p) (pendingStartNs p) (timestampNanoseconds endTs) e
+              detachContext (pendingToken p)
             throwIO e
       }
 
